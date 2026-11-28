@@ -4,7 +4,8 @@ import runpy
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, EmitEvent, OpaqueFunction
+from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -24,9 +25,17 @@ def setup(context):
     nodes = [
         Node(package="robot_state_publisher", executable="robot_state_publisher", parameters=[description]),
         Node(package="controller_manager", executable="ros2_control_node", output="screen",
-             parameters=[description, str(share / "config/ros2_controllers.yaml")]),
+             parameters=[description, str(share / "config/ros2_controllers.yaml")],
+             on_exit=[EmitEvent(event=Shutdown(reason="ros2_control_node exited"))]),
         Node(package="controller_manager", executable="spawner", arguments=["joint_state_broadcaster"], output="screen"),
     ]
+    if enabled("use_gravity_controller"):
+        nodes.append(Node(package="controller_manager", executable="spawner",
+                          arguments=["gravity_compensation_controller", "--controller-manager-timeout", "60"],
+                          output="screen"))
+    if enabled("use_gravity_broadcaster"):
+        nodes.append(Node(package="dm_mc02_hardware", executable="gravity_torque_broadcaster.py",
+                          parameters=[str(share / "config/gravity_torque.yaml")], output="screen"))
     visual_params = [description]
     if enabled("use_moveit"):
         if float(params["mapping_calibrated"]) <= 0.5 or float(params["grip_calibrated"]) <= 0.5:
@@ -49,8 +58,11 @@ def setup(context):
         nodes.append(Node(package="tf2_ros", executable="static_transform_publisher",
                           arguments=["0", "0", "0", "0", "0", "0", "world", "base_link"]))
     if enabled("use_rviz"):
+        # Telemetry needs only RobotModel; MotionPlanning requires MoveIt.
+        rviz_config = (moveit_share / "config/moveit.rviz" if enabled("use_moveit")
+                       else Path(get_package_share_directory("test_robot")) / "rviz/urdf_config.rviz")
         nodes.append(Node(package="rviz2", executable="rviz2", output="screen",
-                          arguments=["-d", str(moveit_share / "config/moveit.rviz")], parameters=visual_params))
+                          arguments=["-d", str(rviz_config)], parameters=visual_params))
     return nodes
 
 
@@ -60,5 +72,7 @@ def generate_launch_description():
         DeclareLaunchArgument("device", default_value="/dev/ttyACM0"),
         DeclareLaunchArgument("use_rviz", default_value="false"),
         DeclareLaunchArgument("use_moveit", default_value="false"),
+        DeclareLaunchArgument("use_gravity_controller", default_value="false"),
+        DeclareLaunchArgument("use_gravity_broadcaster", default_value="false"),
         OpaqueFunction(function=setup),
     ])

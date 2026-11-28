@@ -1,0 +1,6 @@
+gravity_torque_broadcaster:
+  ros__parameters:
+    urdf_path: ""  # test_robot/urdf/test_robot.urdf
+    gripper_position_m: 0.005
+    gravity_m_s2: [0.0, 0.0, -9.81]  # fixed base frame
+    joint_state_timeout_s: 0.1

@@ -63,7 +63,8 @@ public:
     std::vector<uint8_t> encode_position_cmd(
         const int32_t target_urad[NUM_JOINTS],
         uint32_t cmd_timestamp_ms,
-        uint16_t valid_time_ms) {
+        uint16_t valid_time_ms,
+        const int32_t torque_ff_mNm[NUM_JOINTS] = nullptr) {
         std::vector<uint8_t> frame(FRAME_HEADER_SIZE + POSITION_CMD_PAYLOAD_SIZE + 2, 0);
         fill_header(frame.data(), TYPE_POSITION_CMD, POSITION_CMD_PAYLOAD_SIZE);
         uint8_t *p = frame.data() + FRAME_HEADER_SIZE;
@@ -73,6 +74,11 @@ public:
         *p++ = 0;
         for (size_t i = 0; i < NUM_JOINTS; ++i, p += 4) {
             put_u32(p, static_cast<uint32_t>(target_urad[i]));
+        }
+        // Velocity limits remain at their zero/default values in this interface.
+        p += NUM_JOINTS * 4;
+        for (size_t i = 0; i < NUM_JOINTS; ++i, p += 4) {
+            put_u32(p, static_cast<uint32_t>(torque_ff_mNm ? torque_ff_mNm[i] : 0));
         }
         finish_crc(frame);
         return frame;

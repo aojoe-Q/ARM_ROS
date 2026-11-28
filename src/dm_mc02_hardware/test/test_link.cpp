@@ -14,7 +14,7 @@ std::vector<uint8_t> frame(uint8_t type, std::vector<uint8_t> payload) {
     put_u16(f.data()+f.size()-2,crc16_ccitt(f.data(),f.size()-2)); return f;
 }
 std::vector<uint8_t> state(uint8_t sys=SYS_IDLE, uint8_t mask=127, uint16_t fault=0,
-                           int32_t grip=-1000000, uint8_t flags=1, uint8_t mode=10) {
+                           int32_t grip=-1000000, uint8_t flags=1, uint8_t mode=9) {
     std::vector<uint8_t> p(138,0); p[4]=mode; p[5]=sys; put_u16(p.data()+6,fault);
     p[8]=flags; p[9]=mask;
     int32_t pos[7]={100000,-200000,-300000,400000,100000,-100000,grip};
@@ -30,6 +30,9 @@ std::vector<uint8_t> tick(ArmLink& link,uint32_t t,const std::vector<uint8_t>& r
 }
 void type_is(const std::vector<uint8_t>& f,uint8_t type) { require(f.size()>=12 && f[2]==type,"wrong output frame"); }
 int32_t target(const std::vector<uint8_t>& f,int i) { type_is(f,TYPE_POSITION_CMD); return get_i32(f.data()+18+i*4); }
+int32_t torque_ff(const std::vector<uint8_t>& f,int i) {
+    type_is(f,TYPE_POSITION_CMD); return get_i32(f.data()+FRAME_HEADER_SIZE+64+i*4);
+}
 std::vector<uint8_t> arm(ArmLink& link,uint32_t t=100,int32_t grip=-1000000) {
     link.set_claimed(0,true); auto enable=tick(link,t,state(SYS_IDLE,127,0,grip)); type_is(enable,TYPE_ENABLE);
     auto reply=ack(enable[3]); auto s=state(SYS_ENABLED,127,0,grip); reply.insert(reply.end(),s.begin(),s.end());
@@ -47,6 +50,7 @@ int main() {
         int32_t q[7]={1,2,3,4,5,-600000,-700000}; auto f=e.encode_position_cmd(q,123,100);
         require(target(f,5)==-600000 && target(f,6)==-700000,"position offsets");
         require(get_i32(f.data()+46)==0,"velocity default");
+        require(torque_ff(f,0)==0 && torque_ff(f,6)==0,"default torque feed-forward");
     });
     test("baseline preserves negative gripper exactly",[]{ ArmLink l(config()); auto b=arm(l,100,-1234567);
         require(target(b,6)==-1234567,"gripper changed in baseline");
@@ -93,6 +97,83 @@ int main() {
     test("sign and offset round trip",[]{ auto c=config();c.joints[1].sign=-1;c.joints[1].offset=-0.1;ArmLink l(c);arm(l);
         double p,v,e;l.get_joint_state(1,p,v,e);require(std::abs(p-0.1)<1e-9,"mapping feedback");
         l.set_claimed(1,true);l.set_joint_command(1,0.105);require(target(tick(l,121),1)==-205000,"mapping command"); });
+    test("position and effort scale conversions", [] {
+        auto cfg = config();
+        cfg.joints[0].sign = -1;
+        cfg.joints[0].offset = 0.15;
+        cfg.joints[0].position_scale = 0.5;
+        cfg.joints[0].effort_scale = 0.25;
+        ArmLink link(cfg);
+        arm(link);
+        auto telemetry = state(SYS_RUNNING);
+        put_u32(telemetry.data() + FRAME_HEADER_SIZE + 54, static_cast<uint32_t>(-300000));
+        put_u32(telemetry.data() + FRAME_HEADER_SIZE + 82, static_cast<uint32_t>(-1500));
+        put_u16(telemetry.data() + telemetry.size() - 2, crc16_ccitt(telemetry.data(), telemetry.size() - 2));
+        tick(link, 110, telemetry);
+        double position, velocity, effort;
+        link.get_joint_state(0, position, velocity, effort);
+        require(std::abs(position - 0.025) < 1e-9, "position scaling");
+        require(std::abs(velocity - 0.15) < 1e-9, "velocity scaling");
+        require(std::abs(effort - 6.0) < 1e-9, "effort feedback scaling");
+        link.set_joint_command(0, 0.0225);
+        require(std::abs(target(tick(link, 121), 0) - 105000) <= 1, "inverse position scaling");
+    });
+    test("effort command applies sign scale and host limit", [] {
+        auto cfg = config();
+        cfg.joints[0].sign = -1.0;
+        cfg.joints[0].effort_scale = 0.25;
+        cfg.joints[0].effort_limit_nm = 0.5;
+        ArmLink link(cfg);
+        arm(link);
+        link.set_joint_command(0, -0.1);
+        link.set_effort_claimed(0, true);
+        link.set_joint_effort_command(0, 1.0);
+        auto command = tick(link, 121);
+        require(torque_ff(command, 0) == -125, "effort mapping or host soft limit");
+        require(torque_ff(command, 6) == 0, "gripper effort must remain zero");
+    });
+    test("effort-only claim cannot arm", [] {
+        ArmLink link(config());
+        link.set_effort_claimed(0, true);
+        link.set_joint_effort_command(0, 0.4);
+        require(tick(link, 100, state()).empty(), "effort-only claim sent a command");
+        require(link.status().state == ArmState::IDLE, "effort-only claim enabled the arm");
+    });
+    test("effort interface release clears command", [] {
+        auto cfg = config();
+        cfg.joints[0].effort_limit_nm = 0.5;
+        ArmLink link(cfg);
+        arm(link);
+        link.set_joint_command(0, 0.1);
+        link.set_effort_claimed(0, true);
+        link.set_joint_effort_command(0, 0.4);
+        require(torque_ff(tick(link, 121), 0) == 400, "claimed effort was not sent");
+        link.set_effort_claimed(0, false);
+        require(torque_ff(tick(link, 141), 0) == 0, "released effort interface retained torque");
+    });
+    test("non-finite effort command disarms", [] {
+        auto cfg = config();
+        cfg.joints[0].effort_limit_nm = 1.0;
+        ArmLink link(cfg);
+        arm(link);
+        link.set_joint_command(0, 0.1);
+        link.set_effort_claimed(0, true);
+        link.set_joint_effort_command(0, std::numeric_limits<double>::infinity());
+        type_is(tick(link, 121), TYPE_STOP);
+    });
+    test("PC mode must match the configured firmware mode", [] {
+        auto cfg = config();
+        cfg.pc_arm_mode = 9;
+        ArmLink link(cfg);
+        link.set_claimed(0, true);
+        require(tick(link, 90, state(SYS_IDLE, 127, 0, -1000000, 1, 10)).empty(),
+                "enabled in the unconfigured mode");
+        const auto enable = tick(link, 100, state(SYS_IDLE, 127, 0, -1000000, 1, 9));
+        type_is(enable, TYPE_ENABLE);
+        require(tick(link, 101, ack(enable[3])).empty(), "baseline sent before enabled state");
+        type_is(tick(link, 102, state(SYS_ENABLED, 127, 0, -1000000, 1, 9)), TYPE_POSITION_CMD);
+        type_is(tick(link, 103, state(SYS_RUNNING, 127, 0, -1000000, 1, 10)), TYPE_STOP);
+    });
     test("uncalibrated gripper has no fake metre value",[]{ ArmLink l(config());arm(l);double p,v,e;
         l.get_grip_state(p,v,e);require(std::isnan(p),"invented gripper position"); });
     test("calibrated gripper moves within step",[]{ auto c=config();c.grip.calibrated=true;c.grip.command_enable=true;

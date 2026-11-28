@@ -15,6 +15,9 @@ struct JointConfig {
     double mcu_min = -3.2;
     double mcu_max = 3.2;
     double max_step_rad = 0.01;
+    double position_scale = 1.0;  // ROS joint radians per MCU radian
+    double effort_scale = 1.0;    // MCU N·m per ROS joint N·m
+    double effort_limit_nm = 0.0; // Host-side command limit, zero disables torque output
 };
 
 struct GripConfig {
@@ -35,16 +38,17 @@ struct ArmLinkConfig {
     GripConfig grip;
     uint16_t valid_time_ms = 100;
     uint32_t state_timeout_ms = 100;
+    uint8_t pc_arm_mode = 9;
     bool allow_enable = false;
     bool mapping_calibrated = false;
 
     ArmLinkConfig() {
-        joints[0].mcu_min = -2.96054893; joints[0].mcu_max = 2.81695309;
+        joints[0].mcu_min = -2.23882553; joints[0].mcu_max = 2.25446674;
         joints[1].mcu_min = -2.05669899; joints[1].mcu_max = 0.0;
         joints[2].mcu_min = -3.00016972; joints[2].mcu_max = 0.0;
         joints[3].mcu_min = 0.0; joints[3].mcu_max = 3.00567291;
         joints[4].mcu_min = -0.904316101; joints[4].mcu_max = 1.40938965;
-        joints[5].mcu_min = -0.650879326; joints[5].mcu_max = 2.32408657;
+        joints[5].mcu_min = -2.15582775; joints[5].mcu_max = 0.989656677;
     }
     std::string validation_error() const;
 };
@@ -77,8 +81,10 @@ public:
         joint_vel_.fill(0.0);
         joint_eff_.fill(0.0);
         joint_cmd_.fill(std::numeric_limits<double>::quiet_NaN());
+        joint_effort_cmd_.fill(0.0);
         last_sent_.fill(0);
         claimed_.fill(false);
+        effort_claimed_.fill(false);
         feedback_valid_ = false;
         grip_pos_ = grip_vel_ = grip_eff_ = std::numeric_limits<double>::quiet_NaN();
         grip_cmd_ = std::numeric_limits<double>::quiet_NaN();
@@ -89,6 +95,7 @@ public:
     // read() updates feedback only; commands are generated after controller update().
     void receive(uint32_t now_ms, const uint8_t* rx_data, size_t rx_len);
     void set_claimed(size_t joint_idx, bool claimed);
+    void set_effort_claimed(size_t joint_idx, bool claimed);
 
     void get_joint_state(size_t idx, double& pos, double& vel, double& eff) const {
         pos = joint_pos_[idx]; vel = joint_vel_[idx]; eff = joint_eff_[idx];
@@ -98,6 +105,9 @@ public:
     }
 
     void set_joint_command(size_t idx, double pos) { if (idx < NUM_JOINTS - 1) joint_cmd_[idx] = pos; }
+    void set_joint_effort_command(size_t idx, double effort) {
+        if (idx < joint_effort_cmd_.size()) joint_effort_cmd_[idx] = effort;
+    }
     void set_grip_command(double pos) { grip_cmd_ = pos; }
     ArmStatus status() const { return status_; }
 
@@ -108,9 +118,10 @@ private:
     ArmState state_;
     ArmStatus status_;
 
-    std::array<double, 6> joint_pos_, joint_vel_, joint_eff_, joint_cmd_;
+    std::array<double, 6> joint_pos_, joint_vel_, joint_eff_, joint_cmd_, joint_effort_cmd_;
     std::array<int32_t, 6> last_sent_;
     std::array<bool, 7> claimed_;
+    std::array<bool, 6> effort_claimed_;
     double grip_pos_, grip_vel_, grip_eff_, grip_cmd_;
     int32_t last_sent_grip_;
     std::array<int32_t, NUM_JOINTS> motor_position_{};
@@ -131,6 +142,7 @@ private:
     std::vector<uint8_t> send_command(uint32_t now_ms);
     bool check_limits(const int32_t target_urad[NUM_JOINTS]) const;
     bool feedback_ready() const;
+    void clear_effort_commands();
     void disarm(const char* reason);
     std::vector<uint8_t> stop_frame();
     void invalidate_feedback();

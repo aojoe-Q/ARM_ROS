@@ -1,8 +1,8 @@
 # 实机操作指南：从 USB 串口配置到 ROS 2 / MoveIt 控制
 
-适用源码：当前 `ros_test_8` 与 `S27_TEST_2`，USB 协议 v2。更新时间：2026-11-18。
+本指南整理于 2026-11-18，原流程对应 USB 协议 v2。当前 `/home/yaq/ARM_ROS` 与 `/home/yaq/RoboMaster_S27-main` 已同步升级为协议 v3，位置命令载荷为 92 字节。2026-11-27 已从本机控制板实测收到 v3 状态帧，约 100 Hz、CRC 错误为 0。当前固件源码的 `ARM_MODE_PC_CONTROL` 值为 9。串口只读通过，ROS 实机话题与运动控制仍待验证。
 
-本指南使用 **Ubuntu 22.04、ROS 2 Humble、Bash**。除特别说明外，命令都在连接机械臂的 Ubuntu 电脑上执行，不是在 Windows PowerShell 中执行。不会要求修改或重新烧录固件。
+本指南使用 **Ubuntu 22.04、ROS 2 Humble、Bash**。除特别说明外，命令都在连接机械臂的 Ubuntu 电脑上执行，不是在 Windows PowerShell 中执行。当前串口、位置标定与普通位置控制命令以 [完整操作指南](完整操作指南_从串口读取到运行.md) 为准。六轴重力补偿的协议与配置步骤见该指南第 7.7 节。
 
 本文对应当前软件实现。Windows 下已完成离线协议、状态机和模型测试；完整 Ubuntu 构建、ROS 启动和实机动作仍需要按以下步骤验证。每个阶段达到预期后再进入下一阶段，保留实际输出，不把本文的预期当作实测结果。
 
@@ -51,7 +51,7 @@ ls -l /dev/serial/by-id/ 2>/dev/null
 sudo dmesg --follow
 ```
 
-预期看到类似 `cdc_acm ... ttyACM0: USB ACM device`。按 `Ctrl+C` 退出日志查看。
+本机实测看到 `cdc_acm ... ttyACM1: USB ACM device`。按 `Ctrl+C` 退出日志查看。
 
 设备编号可能是 `ttyACM1` 等，要以实际结果为准。若只出现 `ttyUSB0`，核实它是否是另一个 USB 转 UART 适配器；本项目使用 MCU USB CDC 链路，不是随意选择任意串口。
 
@@ -59,10 +59,10 @@ sudo dmesg --follow
 
 ### 1.2 设置当前终端中的设备变量
 
-以下先以实际识别出的 `ttyACM0` 为例：
+本机当前控制板的稳定设备路径如下，推荐直接使用。它当前指向 `/dev/ttyACM1`，重启或重新插拔后内核节点可能改变：
 
 ```bash
-export ARM_DEVICE=/dev/ttyACM0
+export ARM_DEVICE=/dev/serial/by-id/usb-STMicroelectronics_STM32_Virtual_ComPort_316336713233-if00
 ls -l "$ARM_DEVICE"
 udevadm info --query=property --name="$ARM_DEVICE"
 ```
@@ -76,6 +76,7 @@ udevadm info --query=property --name="$ARM_DEVICE"
 ```bash
 ls -l "$ARM_DEVICE"
 id -nG
+# 仅当 id -nG 不含 dialout 且读写测试失败时才执行：
 sudo usermod -aG dialout "$USER"
 ```
 
@@ -83,7 +84,7 @@ sudo usermod -aG dialout "$USER"
 
 ```bash
 id -nG
-export ARM_DEVICE=/dev/ttyACM0
+export ARM_DEVICE=/dev/serial/by-id/usb-STMicroelectronics_STM32_Virtual_ComPort_316336713233-if00
 test -r "$ARM_DEVICE" && test -w "$ARM_DEVICE" && echo "串口读写权限正常"
 ```
 
@@ -104,7 +105,7 @@ ls -l /dev/serial/by-id/
 先查看属性：
 
 ```bash
-udevadm info --name=/dev/ttyACM0 --attribute-walk
+udevadm info --name="$ARM_DEVICE" --attribute-walk
 sudo nano /etc/udev/rules.d/99-dm-mc02.rules
 ```
 
@@ -138,7 +139,7 @@ export ARM_DEVICE=/dev/dm_mc02
 | 主机波特率设置 | 115200 |
 | 数据格式 | 原始二进制模式，8 数据位、无校验、1 停止位 |
 | 流控 | 不使用硬件 RTS/CTS 流控；raw 模式关闭软件流控 |
-| 协议 | `0xA5` 帧头、版本 `0x02`、小端字段、CRC16 |
+| 协议 | `0xA5` 帧头、版本 `0x03`、小端字段、CRC16-CCITT-FALSE；`POSITION_CMD` 载荷 92 字节 |
 | 固件状态数据 | 约 100 Hz 的 STATE 帧 |
 
 `serial_port.cpp` 会在打开设备时自动配置串口，因此通常不需要事先运行 `stty`。115200 是主机提交的串口参数；当前 USB CDC 固件没有用它将 USB 数据速率限制为 UART 的 115200 bit/s。
@@ -251,7 +252,7 @@ python3 src/dm_mc02_hardware/test/run_standalone.py --firmware ~/S27_TEST_2
 source /opt/ros/humble/setup.bash
 source ~/ros_test_8/install_ubuntu/setup.bash
 export ARM_DEVICE=/dev/dm_mc02
-# 没有建立固定名称时，上一行改成实际 /dev/ttyACM0 或 by-id 路径。
+# 没有建立固定名称时，上一行使用本指南设置的 $ARM_DEVICE（by-id 路径）。
 ros2 pkg prefix dm_mc02_hardware
 ```
 
@@ -283,7 +284,7 @@ python3 ~/S27_TEST_2/tools/arm_host_monitor.py \
 | 状态帧率 | 统计值接近 100 Hz；终端默认 5 Hz 刷新不是链路帧率 |
 | 原始位置 | 数值合理，能识别每个电机对应的关节 |
 
-进入 PC 模式后应看到 `mode=10`。当前源码左上右上为 PC 模式；以板上实际反馈验证它确实运行了对应固件。若仍不是 10，先确认板上版本和遥控输入，不要仅凭源码就认定模式已经生效。
+进入 PC 模式后，配套固件应看到 `mode=9`。其他固件构建可能报告 10，应以板上实际反馈为准，并将 Xacro 的 `pc_arm_mode` 设为同一个值。
 
 监视器正常退出后，再用 `fuser` 确认串口释放，进入下一阶段。若 Ubuntu 没有固件工具目录，可先复制整个 `tools` 目录及依赖文件；也可以直接用下一节检查 ROS 遥测，但原始反馈年龄和标定数据最好仍单独采集。
 
@@ -291,10 +292,13 @@ python3 ~/S27_TEST_2/tools/arm_host_monitor.py \
 
 ### 7.1 启动硬件节点
 
-终端 A，已 source 环境并设置设备变量：
+若旧版出现 `libpinocchio_parsers.so` 加载错误，先按《完整操作指南》第 6.1 节重建硬件包。终端 A 执行：
 
 ```bash
-cd ~/ros_test_8
+cd /home/yaq/ARM_ROS
+source /opt/ros/humble/setup.bash
+source /home/yaq/ARM_ROS/install/setup.bash
+export ARM_DEVICE=/dev/serial/by-id/usb-STMicroelectronics_STM32_Virtual_ComPort_316336713233-if00
 mkdir -p ~/arm_logs
 ros2 launch dm_mc02_hardware bringup.launch.xml \
   allow_enable:=0 device:="$ARM_DEVICE" \
@@ -305,9 +309,11 @@ ros2 launch dm_mc02_hardware bringup.launch.xml \
 
 ### 7.2 查看 ROS 状态
 
-终端 B，同样 source `install_ubuntu`：
+终端 B 加载同一个工作区：
 
 ```bash
+source /opt/ros/humble/setup.bash
+source /home/yaq/ARM_ROS/install/setup.bash
 ros2 node list
 ros2 control list_controllers
 ros2 control list_hardware_interfaces
@@ -325,7 +331,7 @@ ros2 topic hz /joint_states
 |---|---|
 | `State=0` | ROS 链路 IDLE；只读状态正常如此 |
 | `State=1 / 2 / 3 / 4` | 等待使能 ACK / 等待首帧条件 / ARMED / FAULT |
-| `mode=10` | 固件 PC 模式 |
+| `mode=9` | 当前配套固件的 PC 模式。其他构建以板上实际反馈为准 |
 | `sys=0 / 1 / 2 / 3` | 固件 IDLE / ENABLED / RUNNING / FAULT |
 | `feedback=0x7f` | 七路反馈有效位均置位 |
 | `fault` | 固件锁存故障位 |
@@ -338,81 +344,11 @@ ros2 topic hz /joint_states
 
 **本阶段通过后再标定**：串口稳定、CRC 无持续错误、六轴反馈有效、各轴映射关系可核对。
 
-## 8. 实测机械臂方向和零位
+## 8. 实测机械臂方向、零位和比例
 
-### 8.1 编辑哪个文件
+按[完整操作指南第 7 节](完整操作指南_从串口读取到运行.md#7-第三步标定机械臂六轴)执行。该节包含每轴零位和正向的确认办法、本机串口采样命令、A/B/C 记录表、三参数计算和 ROS 只读复核。
 
-停止 ROS 进程后，编辑源码：
-
-```bash
-cd ~/ros_test_8
-cp src/dm_mc02_hardware/urdf/dm_mc02.ros2_control.xacro \
-  "$HOME/arm_logs/dm_mc02_calibration_before_$(date +%Y%m%d_%H%M%S).xacro"
-nano src/dm_mc02_hardware/urdf/dm_mc02.ros2_control.xacro
-```
-
-标定期间保持 `mapping_calibrated=0`、`grip_command_enable=0`，继续用 `allow_enable:=0`。
-
-### 8.2 每轴至少测两个参考姿态
-
-通过已经验证过的遥控或机械标定流程，把关节放到可辨认的参考姿态；不要通过尚未标定的 ROS 指令反过来验证标定，也不要强行推动带力的位置环。
-
-对每轴记录：参考姿态 A/B 的电机原始角度，以及按照 URDF 关节轴和几何定义确定的 ROS 角度。
-
-```text
-q_ros = sign × (q_mcu − offset)
-offset = q_mcu_ref − sign × q_ros_ref
-```
-
-沿 ROS 正方向运动，电机读数增大取 `sign=+1`，减小取 `sign=-1`。第二个参考姿态用于验证方向、偏置和比例是否一致。如果变化幅度明显不满足 ±1 比例，不能只修改 sign/offset，应检查关节对应关系、角度定义及是否存在传动比例问题。
-
-| 轴 | MCU A（rad） | ROS A（rad） | MCU B（rad） | ROS B（rad） | sign | offset | 验证 |
-|---|---|---|---|---|---|---|---|
-| J1 | 待测 | 待测 | 待测 | 待测 | 待定 | 待定 | 未执行 |
-| J2 | 待测 | 待测 | 待测 | 待测 | 待定 | 待定 | 未执行 |
-| J3 | 待测 | 待测 | 待测 | 待测 | 待定 | 待定 | 未执行 |
-| J4 | 待测 | 待测 | 待测 | 待测 | 待定 | 待定 | 未执行 |
-| J5 | 待测 | 待测 | 待测 | 待测 | 待定 | 待定 | 未执行 |
-| J6 | 待测 | 待测 | 待测 | 待测 | 待定 | 待定 | 未执行 |
-
-J2/J3 固件范围目前为负角度，URDF 范围为正角度，但不能因此直接认定 sign=-1、offset=0。固件的回零目标也不能直接作为 URDF offset。
-
-如从 `/joint_states` 反推 MCU 角度，须用当时实际生效的 `q_mcu=sign*q_ros+offset`；只有原 sign=1、offset=0 时才能直接抄读数。原始监视器提供的是电机侧角度。
-
-### 8.3 填写配置并验证限位交集
-
-填好六轴 `jointN_sign` 和 `jointN_offset`，确认后将：
-
-```xml
-<param name="mapping_calibrated">1</param>
-```
-
-当前电机侧硬限位：
-
-| 轴 | 最小值 rad | 最大值 rad |
-|---|---:|---:|
-| J1 | -2.96054893 | 2.81695309 |
-| J2 | -2.05669899 | 0 |
-| J3 | -3.00016972 | 0 |
-| J4 | 0 | 3.00567291 |
-| J5 | -0.904316101 | 1.40938965 |
-| J6 | -0.650879326 | 2.32408657 |
-| Grip | -12 | 0 |
-
-这些是电机侧限位，不能改成 ROS 侧角度填写。配置只能收紧，不能越过固件范围。实机模型会取“原 URDF 范围”与“映射后的电机范围”的交集，空交集会拒绝启动，提示检查标定。
-
-### 8.4 每次改配置都重新构建并重启
-
-```bash
-source /opt/ros/humble/setup.bash
-cd ~/ros_test_8
-colcon --log-base log_ubuntu build \
-  --build-base build_ubuntu --install-base install_ubuntu \
-  --packages-select dm_mc02_hardware --event-handlers console_direct+
-source install_ubuntu/setup.bash
-```
-
-重新启动只读遥测，逐轴核对 ROS 反馈方向和参考姿态。当前 `mapping_calibrated` 是 Xacro 内的参数，**不是** `bringup.launch.xml` 暴露的命令行参数；不要用 `mapping_calibrated:=1` 代替完成标定。
+逐轴填写 `jointN_sign`、`jointN_offset` 和 `jointN_position_scale`。先以 `allow_enable:=0` 核对方向和参考姿态，六轴均通过后再在 Xacro 中设 `mapping_calibrated=1`，并复查限位交集。
 
 ## 9. 夹爪标定与保持策略
 
@@ -437,7 +373,7 @@ joint8 的位移不一定等于两爪之间的总间距，要按 URDF 对该关�
 
 ### 10.1 启动允许使能的实机节点
 
-先退出只读 launch，确认没有重复节点或串口占用。机械臂放在已确认可保持的姿态，遥控切入当前固件的 PC 模式，检查反馈实际为 `mode=10`。
+先退出只读 launch，确认没有重复节点或串口占用。机械臂放在已确认可保持的姿态，遥控切入当前固件的 PC 模式，检查反馈实际为 `mode=9`，或与 Xacro 中设置的 `pc_arm_mode` 一致。
 
 终端 A：
 

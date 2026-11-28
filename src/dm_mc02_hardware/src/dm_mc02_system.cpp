@@ -22,6 +22,7 @@ CallbackReturn DmMc02System::on_init(const hardware_interface::HardwareInfo& inf
     hw_states_velocities_.resize(7, 0.0);
     hw_states_efforts_.resize(7, 0.0);
     hw_commands_positions_.resize(7, std::numeric_limits<double>::quiet_NaN());
+    hw_commands_efforts_.resize(6, 0.0);
 
     // Read device path from hardware_parameters
     auto it = info_.hardware_parameters.find("device");
@@ -67,6 +68,9 @@ void DmMc02System::load_config_from_params() {
         link_cfg_.joints[i].mcu_min = get_param(prefix + "mcu_min", defaults.joints[i].mcu_min);
         link_cfg_.joints[i].mcu_max = get_param(prefix + "mcu_max", defaults.joints[i].mcu_max);
         link_cfg_.joints[i].max_step_rad = get_param(prefix + "max_step_rad", 0.01);
+        link_cfg_.joints[i].position_scale = get_param(prefix + "position_scale", 1.0);
+        link_cfg_.joints[i].effort_scale = get_param(prefix + "effort_scale", 1.0);
+        link_cfg_.joints[i].effort_limit_nm = get_param(prefix + "effort_limit_nm", 0.0);
     }
 
     // Grip config
@@ -87,6 +91,10 @@ void DmMc02System::load_config_from_params() {
         throw std::invalid_argument("invalid timing parameters");
     link_cfg_.valid_time_ms = static_cast<uint16_t>(valid_ms);
     link_cfg_.state_timeout_ms = static_cast<uint32_t>(timeout_ms);
+    const double pc_arm_mode = get_param("pc_arm_mode", defaults.pc_arm_mode);
+    if (pc_arm_mode != 9 && pc_arm_mode != 10)
+        throw std::invalid_argument("PC arm mode must be 9 or 10");
+    link_cfg_.pc_arm_mode = static_cast<uint8_t>(pc_arm_mode);
     link_cfg_.allow_enable = (get_param("allow_enable", 0.0) > 0.5);
     link_cfg_.mapping_calibrated = get_param("mapping_calibrated", 0.0) > 0.5;
 }
@@ -105,6 +113,9 @@ std::vector<hardware_interface::CommandInterface> DmMc02System::export_command_i
     std::vector<hardware_interface::CommandInterface> command_interfaces;
     for (size_t i = 0; i < 7; ++i) {
         command_interfaces.emplace_back(info_.joints[i].name, hardware_interface::HW_IF_POSITION, &hw_commands_positions_[i]);
+    }
+    for (size_t i = 0; i < 6; ++i) {
+        command_interfaces.emplace_back(info_.joints[i].name, hardware_interface::HW_IF_EFFORT, &hw_commands_efforts_[i]);
     }
     return command_interfaces;
 }
@@ -135,6 +146,7 @@ CallbackReturn DmMc02System::on_cleanup(const rclcpp_lifecycle::State&) {
 
 CallbackReturn DmMc02System::on_activate(const rclcpp_lifecycle::State&) {
     RCLCPP_INFO(rclcpp::get_logger("DmMc02System"), "Activating (telemetry only until controller claims)");
+    std::fill(hw_commands_efforts_.begin(), hw_commands_efforts_.end(), 0.0);
     return CallbackReturn::SUCCESS;
 }
 
@@ -144,6 +156,7 @@ CallbackReturn DmMc02System::on_deactivate(const rclcpp_lifecycle::State&) {
     if (link_) link_ = std::make_unique<dm_mc02::ArmLink>(link_cfg_);
     std::fill(hw_commands_positions_.begin(), hw_commands_positions_.end(),
               std::numeric_limits<double>::quiet_NaN());
+    std::fill(hw_commands_efforts_.begin(), hw_commands_efforts_.end(), 0.0);
     return CallbackReturn::SUCCESS;
 }
 
@@ -151,14 +164,27 @@ return_type DmMc02System::prepare_command_mode_switch(
     const std::vector<std::string>& start_interfaces,
     const std::vector<std::string>& /*stop_interfaces*/)
 {
-    // Only allow position interfaces
+    // Position and effort commands are supported for the calibrated six-axis arm.
     for (const auto& iface : start_interfaces) {
-        const bool ours = std::any_of(info_.joints.begin(), info_.joints.end(),
-            [&](const auto& joint) { return iface.rfind(joint.name + "/", 0) == 0; });
-        if (!ours) continue;  // ros2_control can pass interfaces owned by another hardware component.
-        if (iface.substr(iface.find('/') + 1) != "position" ||
-            !link_cfg_.allow_enable || !link_cfg_.mapping_calibrated ||
-            (iface == "joint8/position" && !link_cfg_.grip.command_enable)) {
+        const auto separator = iface.find('/');
+        if (separator == std::string::npos) continue;
+        const std::string joint_name = iface.substr(0, separator);
+        const std::string interface_name = iface.substr(separator + 1);
+        const auto joint_it = std::find_if(info_.joints.begin(), info_.joints.end(),
+            [&](const auto& joint) { return joint.name == joint_name; });
+        if (joint_it == info_.joints.end()) continue;
+        const size_t joint_index = static_cast<size_t>(std::distance(info_.joints.begin(), joint_it));
+
+        bool allowed = link_cfg_.allow_enable && link_cfg_.mapping_calibrated;
+        if (interface_name == hardware_interface::HW_IF_POSITION) {
+            allowed = allowed && (joint_index < 6 ||
+                (joint_index == 6 && link_cfg_.grip.command_enable));
+        } else if (interface_name == hardware_interface::HW_IF_EFFORT) {
+            allowed = allowed && joint_index < 6;
+        } else {
+            allowed = false;
+        }
+        if (!allowed) {
             RCLCPP_ERROR(rclcpp::get_logger("DmMc02System"), "Command interface disabled: %s", iface.c_str());
             return return_type::ERROR;
         }
@@ -178,12 +204,24 @@ return_type DmMc02System::perform_command_mode_switch(
                 hw_commands_positions_[i] = std::numeric_limits<double>::quiet_NaN();
             }
         }
+        for (size_t i = 0; i < 6; ++i) {
+            if (iface == info_.joints[i].name + "/effort") {
+                link_->set_effort_claimed(i, false);
+                hw_commands_efforts_[i] = 0.0;
+            }
+        }
     }
     for (const auto& iface : start_interfaces) {
         for (size_t i = 0; i < 7; ++i) {
             if (iface == info_.joints[i].name + "/position") {
                 link_->set_claimed(i, true);
                 hw_commands_positions_[i] = hw_states_positions_[i];
+            }
+        }
+        for (size_t i = 0; i < 6; ++i) {
+            if (iface == info_.joints[i].name + "/effort") {
+                link_->set_effort_claimed(i, true);
+                hw_commands_efforts_[i] = 0.0;
             }
         }
     }
@@ -196,6 +234,10 @@ return_type DmMc02System::read(const rclcpp::Time&, const rclcpp::Duration&) {
     uint8_t rx_buf[4096];
     size_t n = port_->read(rx_buf, sizeof(rx_buf));
     if (n == static_cast<size_t>(-1)) {
+        const double invalid = std::numeric_limits<double>::quiet_NaN();
+        std::fill(hw_states_positions_.begin(), hw_states_positions_.end(), invalid);
+        std::fill(hw_states_velocities_.begin(), hw_states_velocities_.end(), invalid);
+        std::fill(hw_states_efforts_.begin(), hw_states_efforts_.end(), invalid);
         RCLCPP_ERROR(rclcpp::get_logger("DmMc02System"), "Serial port read I/O error");
         return return_type::ERROR;
     }
@@ -230,6 +272,7 @@ return_type DmMc02System::write(const rclcpp::Time&, const rclcpp::Duration&) {
     // Push commands to link (joints 0-5, then grip at 6)
     for (size_t i = 0; i < 6; ++i) {
         link_->set_joint_command(i, hw_commands_positions_[i]);
+        link_->set_joint_effort_command(i, hw_commands_efforts_[i]);
     }
     link_->set_grip_command(hw_commands_positions_[6]);
 

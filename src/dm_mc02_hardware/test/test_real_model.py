@@ -62,6 +62,15 @@ class ModelTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "joint2.*overlap"):
             self.adapt(robot)
 
+    def test_joint_position_scale_applies_to_limits_and_rates(self):
+        robot, params = self.calibrated()
+        params["joint2_position_scale"].text = "0.5"
+        _, limits, _ = self.adapt(robot)
+        joint2 = limits["joint2"]
+        self.assertAlmostEqual(joint2["max_position"], 2.05669899 * 0.5)
+        self.assertEqual(joint2["max_velocity"], 0.2)
+        self.assertEqual(joint2["max_acceleration"], 0.4)
+
     def test_gripper_rate_in_motor_units(self):
         robot, params = self.calibrated()
         params["grip_calibrated"].text = "1"
@@ -89,11 +98,22 @@ class ModelTest(unittest.TestCase):
 
     def test_defaults_match_firmware_snapshot(self):
         _, params = source_model()
-        expected = [(-2.96054893, 2.81695309), (-2.05669899, 0), (-3.00016972, 0),
-                    (0, 3.00567291), (-0.904316101, 1.40938965), (-0.650879326, 2.32408657)]
+        expected = [(-2.23882553, 2.25446674), (-2.05669899, 0), (-3.00016972, 0),
+                    (0, 3.00567291), (-0.904316101, 1.40938965), (-2.15582775, 0.989656677)]
         for i, (lo, hi) in enumerate(expected, 1):
             self.assertEqual(float(params[f"joint{i}_mcu_min"].text), lo)
             self.assertEqual(float(params[f"joint{i}_mcu_max"].text), hi)
+
+    def test_effort_command_interfaces_exclude_gripper(self):
+        robot, _ = source_model()
+        control = robot.find("ros2_control")
+        for i in range(1, 7):
+            joint = control.find(f"joint[@name='joint{i}']")
+            commands = {interface.get("name") for interface in joint.findall("command_interface")}
+            self.assertIn("effort", commands)
+        gripper = control.find("joint[@name='joint8']")
+        gripper_commands = {interface.get("name") for interface in gripper.findall("command_interface")}
+        self.assertNotIn("effort", gripper_commands)
 
 
 if __name__ == "__main__":

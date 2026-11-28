@@ -5,9 +5,9 @@
 
 namespace dm_mc02 {
 
-// Protocol v2 frame types
+// Protocol v3 frame types
 constexpr uint8_t FRAME_SOF = 0xA5;
-constexpr uint8_t FRAME_VERSION = 0x02;
+constexpr uint8_t FRAME_VERSION = 0x03;
 
 constexpr uint8_t TYPE_STATE = 0x01;
 constexpr uint8_t TYPE_POSITION_CMD = 0x02;
@@ -51,7 +51,7 @@ constexpr uint8_t FLAG_DM_FAILED = 0x10;
 constexpr size_t NUM_JOINTS = 7;
 constexpr size_t FRAME_HEADER_SIZE = 10;
 constexpr size_t STATE_PAYLOAD_SIZE = 138;
-constexpr size_t POSITION_CMD_PAYLOAD_SIZE = 64;
+constexpr size_t POSITION_CMD_PAYLOAD_SIZE = 92;
 constexpr size_t ACK_PAYLOAD_SIZE = 4;
 
 // CRC16-CCITT-FALSE (poly 0x1021, init 0xFFFF, no XOR out)
@@ -100,6 +100,7 @@ struct PositionCmdFrame {
     uint8_t reserved;
     int32_t target_position_urad[7];
     int32_t velocity_limit_urad_s[7];  // 0 = firmware default (0.5 rad/s)
+    int32_t torque_ff_mNm[7];          // milliNewton·m, joint8 must remain zero
     uint16_t crc16;
 } __attribute__((packed));
 

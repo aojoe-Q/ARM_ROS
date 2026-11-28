@@ -10,9 +10,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(ament_cmake REQUIRED)
 find_package(hardware_interface REQUIRED)
+find_package(controller_interface REQUIRED)
+find_package(ament_index_cpp REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
+find_package(pinocchio REQUIRED)
 
 # Hardware interface library
 add_library(${PROJECT_NAME} SHARED
@@ -33,7 +36,23 @@ ament_target_dependencies(${PROJECT_NAME}
   rclcpp_lifecycle
 )
 
+# Load Pinocchio only when ros2_control loads the gravity controller plugin.
+add_library(dm_mc02_gravity_controller SHARED src/gravity_compensation_controller.cpp)
+target_include_directories(dm_mc02_gravity_controller PRIVATE include)
+ament_target_dependencies(dm_mc02_gravity_controller
+  hardware_interface
+  controller_interface
+  ament_index_cpp
+  pluginlib
+  rclcpp
+  rclcpp_lifecycle
+)
+target_link_libraries(dm_mc02_gravity_controller pinocchio::pinocchio)
+# Keep the build-time Pinocchio library directory available after installation.
+set_target_properties(dm_mc02_gravity_controller PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
+
 pluginlib_export_plugin_description_file(hardware_interface pluginlib_export_plugin.xml)
+pluginlib_export_plugin_description_file(controller_interface controller_plugins.xml)
 
 install(TARGETS ${PROJECT_NAME}
   EXPORT export_${PROJECT_NAME}
@@ -41,6 +60,7 @@ install(TARGETS ${PROJECT_NAME}
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin
 )
+install(TARGETS dm_mc02_gravity_controller LIBRARY DESTINATION lib)
 
 install(DIRECTORY include/
   DESTINATION include
@@ -49,6 +69,9 @@ install(DIRECTORY include/
 install(DIRECTORY launch config urdf
   DESTINATION share/${PROJECT_NAME}
 )
+
+install(PROGRAMS scripts/gravity_torque_broadcaster.py DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/gravity_model.py DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   enable_testing()

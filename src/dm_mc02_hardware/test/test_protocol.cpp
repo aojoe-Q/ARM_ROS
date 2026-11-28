@@ -27,8 +27,10 @@ TEST(ProtocolTest, EncodePositionCmdUsesFirmwareOrder) {
     FrameEncoder enc;
     enc.update_host_time(2000);
     int32_t target[NUM_JOINTS] = {100000,-200000,300000,-400000,500000,-600000,700000};
-    auto frame = enc.encode_position_cmd(target, 2000, 100);
+    int32_t torque_ff[NUM_JOINTS] = {1000,-2000,3000,-4000,5000,-6000,0};
+    auto frame = enc.encode_position_cmd(target, 2000, 100, torque_ff);
     ASSERT_EQ(frame.size(), FRAME_HEADER_SIZE + POSITION_CMD_PAYLOAD_SIZE + 2);
+    EXPECT_EQ(frame[1], 0x03);
     const uint8_t *p = frame.data() + FRAME_HEADER_SIZE;
     EXPECT_EQ(get_u32(p), 2000u);
     EXPECT_EQ(get_u16(p + 4), 100u);
@@ -36,6 +38,9 @@ TEST(ProtocolTest, EncodePositionCmdUsesFirmwareOrder) {
     EXPECT_EQ(get_i32(p + 8), 100000);
     EXPECT_EQ(get_i32(p + 8 + 5 * 4), -600000);
     EXPECT_EQ(get_i32(p + 8 + 6 * 4), 700000);
+    EXPECT_EQ(get_i32(p + 64), 1000);
+    EXPECT_EQ(get_i32(p + 64 + 5 * 4), -6000);
+    EXPECT_EQ(get_i32(p + 64 + 6 * 4), 0);
     EXPECT_EQ(get_u16(frame.data() + frame.size() - 2),
               crc16_ccitt(frame.data(), frame.size() - 2));
 }
@@ -44,7 +49,7 @@ TEST(ProtocolTest, DecodeStateAndAckInOneTransfer) {
     StateFrame sf{};
     sf.header = {FRAME_SOF, FRAME_VERSION, TYPE_STATE, 0, STATE_PAYLOAD_SIZE, 3000};
     sf.timestamp_ms = 3000;
-    sf.arm_mode = 10;
+    sf.arm_mode = 9;
     sf.system_state = SYS_RUNNING;
     sf.fault_code = 0;
     sf.flags = 1;
@@ -77,7 +82,7 @@ TEST(ProtocolTest, DecodeStateAndAckInOneTransfer) {
     AckFrame decoded_ack{};
     ASSERT_TRUE(dec.take_state(decoded_state));
     ASSERT_TRUE(dec.take_ack(decoded_ack));
-    EXPECT_EQ(decoded_state.arm_mode, 10);
+    EXPECT_EQ(decoded_state.arm_mode, 9);
     EXPECT_EQ(decoded_state.feedback_age_ms[6], 5);
     EXPECT_EQ(decoded_state.position_urad[6], 700000);
     EXPECT_EQ(decoded_ack.acked_type, TYPE_ENABLE);

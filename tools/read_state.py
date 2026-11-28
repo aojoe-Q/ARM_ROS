@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only USB protocol v2 STATE monitor. Never writes to the port.
+"""Read-only USB protocol v2/v3 STATE monitor. Never writes to the port.
 
 python3 tools/read_state.py --port /dev/ttyACM0 --duration 10 [--csv out.csv]
 Frame layout follows src/dm_mc02_hardware/include/dm_mc02_hardware/arm_protocol.hpp.
@@ -12,7 +12,9 @@ import time
 
 import serial
 
-SOF, VERSION, TYPE_STATE = 0xA5, 0x02, 0x01
+SOF, TYPE_STATE = 0xA5, 0x01
+STATE_VERSIONS = (0x02, 0x03)  # Both versions use the same STATE payload.
+MAX_PAYLOAD = 160
 HEADER = struct.Struct("<BBBBHI")
 STATE = struct.Struct("<IBBHBBH7H7i7i7i7i")
 STATE_FRAME = HEADER.size + STATE.size + 2
@@ -30,18 +32,18 @@ def crc16(data):
 
 
 def frames(buf, stats):
-    """Yield decoded STATE payloads, consuming bytes from buf."""
+    """Yield protocol versions and decoded STATE payloads from buf."""
     while True:
-        start = buf.find(bytes([SOF, VERSION]))
+        start = buf.find(SOF)
         if start < 0:
-            del buf[:-1]
+            buf.clear()
             return
         del buf[:start]
         if len(buf) < HEADER.size:
             return
-        _, _, ftype, _, length, _ = HEADER.unpack_from(buf)
+        _, version, ftype, _, length, _ = HEADER.unpack_from(buf)
         total = HEADER.size + length + 2
-        if length > 512:
+        if version not in STATE_VERSIONS or length > MAX_PAYLOAD:
             del buf[:1]
             continue
         if len(buf) < total:
@@ -53,33 +55,31 @@ def frames(buf, stats):
             continue
         del buf[:total]
         if ftype == TYPE_STATE and total == STATE_FRAME:
-            yield STATE.unpack_from(frame, HEADER.size)
+            yield version, STATE.unpack_from(frame, HEADER.size)
         else:
             stats["other"] += 1
 
 
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--port", required=True)
-    p.add_argument("--duration", type=float, default=10.0)
-    p.add_argument("--csv")
-    args = p.parse_args()
-
-    ser = serial.Serial(args.port, 115200, timeout=0.05)
+def read_state(port, duration, csv_path=None, *, exclusive=None):
+    ser = serial.Serial(port, 115200, timeout=0.05, exclusive=exclusive)
     writer = None
-    if args.csv:
-        f = open(args.csv, "w", newline="")
+    if csv_path:
+        f = open(csv_path, "w", newline="")
         writer = csv.writer(f)
         writer.writerow(["host_t", "mcu_ms", "mode", "sys", "fault", "flags", "feedback"]
                         + [f"{n}_age_ms" for n in NAMES] + [f"{n}_rad" for n in NAMES])
 
-    buf, stats = bytearray(), {"state": 0, "crc_err": 0, "other": 0}
+    buf, stats = bytearray(), {"crc_err": 0, "other": 0}
+    state_counts = dict.fromkeys(STATE_VERSIONS, 0)
+    rx_bytes = 0
     t0 = last_print = time.monotonic()
     try:
-        while time.monotonic() - t0 < args.duration:
-            buf += ser.read(4096)
-            for s in frames(buf, stats):
-                stats["state"] += 1
+        while time.monotonic() - t0 < duration:
+            chunk = ser.read(4096)
+            rx_bytes += len(chunk)
+            buf.extend(chunk)
+            for version, s in frames(buf, stats):
+                state_counts[version] += 1
                 mcu_ms, mode, sys_state, fault, flags, fb = s[0], s[1], s[2], s[3], s[4], s[5]
                 ages = s[7:14]
                 pos = [v / 1e6 for v in s[14:21]]
@@ -90,7 +90,7 @@ def main():
                 now = time.monotonic()
                 if now - last_print >= 0.5:
                     last_print = now
-                    print(f"mode={mode} sys={sys_state} fault=0x{fault:04x} flags=0x{flags:02x} "
+                    print(f"proto=v{version} mode={mode} sys={sys_state} fault=0x{fault:04x} flags=0x{flags:02x} "
                           f"feedback=0x{fb:02x} ready={'yes' if flags & 1 else 'no'}")
                     print("  pos rad: " + "  ".join(f"{n}={v:+.4f}" for n, v in zip(NAMES, pos)))
                     print("  age ms : " + "  ".join(f"{n}={a}" for n, a in zip(NAMES, ages)))
@@ -101,9 +101,20 @@ def main():
         if writer:
             f.close()
     elapsed = time.monotonic() - t0
-    print(f"\nSTATE frames={stats['state']} ({stats['state'] / elapsed:.1f} Hz) "
-          f"crc_err={stats['crc_err']} other_frames={stats['other']}")
-    return 0 if stats["state"] else 1
+    state_count = sum(state_counts.values())
+    versions = " ".join(f"v{version}={count}" for version, count in state_counts.items())
+    print(f"\nSTATE frames={state_count} ({state_count / elapsed:.1f} Hz) "
+          f"crc_err={stats['crc_err']} other_frames={stats['other']} rx_bytes={rx_bytes} {versions}")
+    return 0 if state_count else 1
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--port", required=True)
+    p.add_argument("--duration", type=float, default=10.0)
+    p.add_argument("--csv")
+    args = p.parse_args()
+    return read_state(args.port, args.duration, args.csv)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,9 @@ std::string ArmLinkConfig::validation_error() const {
             !std::isfinite(j.mcu_min) || !std::isfinite(j.mcu_max) ||
             j.mcu_min >= j.mcu_max || j.mcu_min < firmware.joints[i].mcu_min ||
             j.mcu_max > firmware.joints[i].mcu_max ||
+            !std::isfinite(j.position_scale) || j.position_scale <= 0.0 ||
+            !std::isfinite(j.effort_scale) || j.effort_scale <= 0.0 ||
+            !std::isfinite(j.effort_limit_nm) || j.effort_limit_nm < 0.0 ||
             !in_range(j.max_step_rad, 0.000001, 0.01)) return "invalid joint mapping/limits/step";
     }
     if (!std::isfinite(grip.mcu_min) || !std::isfinite(grip.mcu_max) ||
@@ -32,6 +35,7 @@ std::string ArmLinkConfig::validation_error() const {
     if (valid_time_ms < 40 || valid_time_ms > 300 || state_timeout_ms == 0 ||
         state_timeout_ms > 100) return "invalid timing configuration";
     if (allow_enable && !mapping_calibrated) return "arm mapping has not been calibrated";
+    if (pc_arm_mode != 9 && pc_arm_mode != 10) return "PC arm mode must be 9 or 10";
     return {};
 }
 
@@ -81,7 +85,7 @@ std::vector<uint8_t> ArmLink::step(uint32_t now_ms, const uint8_t* rx_data, size
     if (state_ == ArmState::IDLE) {
         return status_.any_joint_claimed ? try_arm(now_ms) : std::vector<uint8_t>{};
     }
-    if (status_.arm_mode != 10 || !feedback_ready()) {
+    if (status_.arm_mode != cfg_.pc_arm_mode || !feedback_ready()) {
         disarm("PC mode or fresh feedback lost");
         return stop_frame();
     }
@@ -115,10 +119,21 @@ void ArmLink::set_claimed(size_t joint_idx, bool claimed) {
     if (joint_idx < 6) joint_cmd_[joint_idx] = nan;
     else grip_cmd_ = nan;
     if (!std::any_of(claimed_.begin(), claimed_.end(), [](bool c) { return c; })) {
+        clear_effort_commands();
         if (state_ != ArmState::IDLE && state_ != ArmState::FAULT) stop_pending_ = true;
         state_ = status_.state = ArmState::IDLE;
         // Releasing all command interfaces is the explicit fault recovery boundary.
     }
+}
+
+void ArmLink::set_effort_claimed(size_t joint_idx, bool claimed) {
+    if (joint_idx >= effort_claimed_.size()) return;
+    effort_claimed_[joint_idx] = claimed;
+    joint_effort_cmd_[joint_idx] = 0.0;
+}
+
+void ArmLink::clear_effort_commands() {
+    joint_effort_cmd_.fill(0.0);
 }
 
 void ArmLink::handle_state_frame(const StateFrame& sf, uint32_t now_ms) {
@@ -138,9 +153,11 @@ void ArmLink::handle_state_frame(const StateFrame& sf, uint32_t now_ms) {
     feedback_valid_ = feedback_ready();
     for (size_t i = 0; i < 6; ++i) {
         const bool valid = (sf.feedback_valid & (1U << i)) && sf.feedback_age_ms[i] <= 100;
-        joint_pos_[i] = valid ? cfg_.joints[i].sign * (urad_to_rad(sf.position_urad[i]) - cfg_.joints[i].offset) : nan;
-        joint_vel_[i] = valid ? cfg_.joints[i].sign * urads_to_rads(sf.velocity_urad_s[i]) : nan;
-        joint_eff_[i] = valid ? cfg_.joints[i].sign * mnm_to_nm(sf.torque_mNm[i]) : nan;
+        const auto& joint = cfg_.joints[i];
+        const double position_factor = joint.sign * joint.position_scale;
+        joint_pos_[i] = valid ? position_factor * (urad_to_rad(sf.position_urad[i]) - joint.offset) : nan;
+        joint_vel_[i] = valid ? position_factor * urads_to_rads(sf.velocity_urad_s[i]) : nan;
+        joint_eff_[i] = valid ? joint.sign * mnm_to_nm(sf.torque_mNm[i]) / joint.effort_scale : nan;
     }
     grip_pos_ = grip_vel_ = grip_eff_ = nan;
     if (cfg_.grip.calibrated && (sf.feedback_valid & 0x40) && sf.feedback_age_ms[6] <= 100) {
@@ -152,7 +169,7 @@ void ArmLink::handle_state_frame(const StateFrame& sf, uint32_t now_ms) {
         grip_eff_ = mnm_to_nm(sf.torque_mNm[6]) / scale;
     }
     // Latch an unsafe STATE even if a later frame in this USB read reports recovery.
-    if (state_ == ArmState::ARMED && (sf.arm_mode != 10 || !feedback_ready() ||
+    if (state_ == ArmState::ARMED && (sf.arm_mode != cfg_.pc_arm_mode || !feedback_ready() ||
         sf.fault_code != 0 || (sf.system_state != SYS_ENABLED && sf.system_state != SYS_RUNNING))) {
         disarm("unsafe MCU state");
     }
@@ -175,7 +192,8 @@ void ArmLink::handle_ack_frame(const AckFrame& af) {
 }
 
 std::vector<uint8_t> ArmLink::try_arm(uint32_t now_ms) {
-    if (!cfg_.allow_enable || !cfg_.mapping_calibrated || status_.arm_mode != 10 || !feedback_ready()) return {};
+    if (!cfg_.allow_enable || !cfg_.mapping_calibrated ||
+        status_.arm_mode != cfg_.pc_arm_mode || !feedback_ready()) return {};
     if (status_.flags & (FLAG_CAN_FAULT | FLAG_DM_FAILED)) return {};
     if (!check_limits(motor_position_.data())) {
         disarm("measured baseline outside configured motor limits");
@@ -202,21 +220,42 @@ std::vector<uint8_t> ArmLink::send_baseline(uint32_t now_ms) {
     last_cmd_ms_ = now_ms;
     state_ = status_.state = ArmState::ARMED;
     ++status_.frames_sent;
-    return encoder_.encode_position_cmd(motor_position_.data(), now_ms, cfg_.valid_time_ms);
+    const std::array<int32_t, NUM_JOINTS> torque_ff_mNm{};
+    return encoder_.encode_position_cmd(
+        motor_position_.data(), now_ms, cfg_.valid_time_ms, torque_ff_mNm.data());
 }
 
 std::vector<uint8_t> ArmLink::send_command(uint32_t now_ms) {
     int32_t target[NUM_JOINTS];
+    std::array<int32_t, NUM_JOINTS> torque_ff_mNm{};
     for (size_t i = 0; i < 6; ++i) {
         target[i] = last_sent_[i];
         if (!claimed_[i] || std::isnan(joint_cmd_[i])) continue;
-        const double mcu = cfg_.joints[i].sign * joint_cmd_[i] + cfg_.joints[i].offset;
+        const auto& joint = cfg_.joints[i];
+        const double mcu = joint.offset + joint.sign * joint_cmd_[i] / joint.position_scale;
         if (!in_range(mcu, cfg_.joints[i].mcu_min, cfg_.joints[i].mcu_max)) {
             disarm("non-finite or out-of-range joint command"); return stop_frame();
         }
         target[i] = rad_to_urad(mcu);
         if (std::abs(static_cast<double>(target[i]) - last_sent_[i]) > cfg_.joints[i].max_step_rad * 1e6) {
             disarm("joint max_step exceeded"); return stop_frame();
+        }
+
+        if (effort_claimed_[i]) {
+            const auto& joint = cfg_.joints[i];
+            const double commanded_effort = joint_effort_cmd_[i];
+            if (!std::isfinite(commanded_effort)) {
+                disarm("non-finite effort command"); return stop_frame();
+            }
+            const double limited_effort = std::clamp(
+                commanded_effort, -joint.effort_limit_nm, joint.effort_limit_nm);
+            const double motor_effort = joint.sign * joint.effort_scale * limited_effort;
+            const double max_convertible_effort =
+                static_cast<double>(std::numeric_limits<int32_t>::max()) / NM_TO_MNM;
+            if (!std::isfinite(motor_effort) || std::abs(motor_effort) > max_convertible_effort) {
+                disarm("effort command conversion overflow"); return stop_frame();
+            }
+            torque_ff_mNm[i] = nm_to_mnm(motor_effort);
         }
     }
     target[6] = last_sent_grip_;
@@ -235,7 +274,7 @@ std::vector<uint8_t> ArmLink::send_command(uint32_t now_ms) {
     last_sent_grip_ = target[6];
     last_cmd_ms_ = now_ms;
     ++status_.frames_sent;
-    return encoder_.encode_position_cmd(target, now_ms, cfg_.valid_time_ms);
+    return encoder_.encode_position_cmd(target, now_ms, cfg_.valid_time_ms, torque_ff_mNm.data());
 }
 
 bool ArmLink::check_limits(const int32_t target[NUM_JOINTS]) const {
@@ -255,6 +294,7 @@ bool ArmLink::feedback_ready() const {
 }
 
 void ArmLink::disarm(const char* reason) {
+    clear_effort_commands();
     if (state_ != ArmState::FAULT) {
         stop_pending_ = true;
         status_.reason = reason;

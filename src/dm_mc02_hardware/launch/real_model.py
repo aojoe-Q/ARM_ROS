@@ -1,4 +1,4 @@
-"""Build real-hardware limits from the same sign/offset parameters as the driver.
+"""Build real-hardware limits from the same mapping parameters as the driver.
 
 Pure standard-library functions so model checks can run without ROS.
 """
@@ -34,9 +34,13 @@ def adapt_description(xml):
         limit = root.find(f"joint[@name='{name}']/limit")
         if limit is None:
             raise ValueError(f"Missing URDF limits: {name}")
-        entry = dict(has_velocity_limits=True, max_velocity=0.4,
-                     has_acceleration_limits=True, max_acceleration=0.8)
-        limit.set("velocity", "0.4")
+        scale = number(name + "_position_scale") if name + "_position_scale" in params else 1.0
+        if scale <= 0:
+            raise ValueError(f"Invalid position scale for {name}")
+        velocity, acceleration = 0.4 * min(scale, 1.0), 0.8 * min(scale, 1.0)
+        entry = dict(has_velocity_limits=True, max_velocity=velocity,
+                     has_acceleration_limits=True, max_acceleration=acceleration)
+        limit.set("velocity", str(velocity))
         if calibrated:
             sign, offset = number(name + "_sign"), number(name + "_offset")
             if sign not in (-1, 1):
@@ -45,11 +49,11 @@ def adapt_description(xml):
             if lo >= hi:
                 raise ValueError(f"Invalid motor limits for {name}")
             # MoveIt must respect BOTH model limits and calibrated motor travel.
-            mapped = sorted((sign * (lo - offset), sign * (hi - offset)))
+            mapped = sorted((sign * scale * (lo - offset), sign * scale * (hi - offset)))
             lower = max(float(limit.attrib["lower"]), mapped[0])
             upper = min(float(limit.attrib["upper"]), mapped[1])
             if upper - lower < 1e-6:
-                raise ValueError(f"{name}: motor/URDF ranges do not overlap; check sign and offset")
+                raise ValueError(f"{name}: motor/URDF ranges do not overlap. Check sign, offset and position scale")
             limit.set("lower", str(lower))
             limit.set("upper", str(upper))
             entry.update(has_position_limits=True, min_position=lower, max_position=upper)

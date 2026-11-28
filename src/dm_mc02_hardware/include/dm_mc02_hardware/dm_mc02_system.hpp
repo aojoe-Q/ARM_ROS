@@ -44,6 +44,7 @@ private:
     std::vector<double> hw_states_velocities_;
     std::vector<double> hw_states_efforts_;
     std::vector<double> hw_commands_positions_;
+    std::vector<double> hw_commands_efforts_;
 
     // Config
     std::string device_;

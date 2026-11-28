@@ -13,29 +13,36 @@
         <param name="mapping_calibrated">0</param>
 
         <!-- ========== 关节映射参数 ========== -->
-        <!-- 转换公式：q_ros = sign * (q_mcu - offset) -->
+        <!-- 位置 q_ros = sign * position_scale * (q_mcu - offset) -->
+        <!-- 力矩反馈 tau_ros = sign * tau_mcu / effort_scale -->
         <!-- sign: 方向，只能是 +1.0 或 -1.0 -->
         <!-- offset: URDF零位时对应的电机角度（rad） -->
         <!-- 下面的 1.0 和 0.0 是占位值，必须通过实测确定！ -->
         <!-- Offsets must be measured at the real zero; J3 is not 0.1 rad by definition. -->
 
         <param name="joint1_sign">1.0</param><param name="joint1_offset">0.0</param>
-        <param name="joint1_mcu_min">-2.96054893</param><param name="joint1_mcu_max">2.81695309</param><param name="joint1_max_step_rad">0.01</param>
+        <param name="joint1_position_scale">1.0</param><param name="joint1_effort_scale">1.0</param><param name="joint1_effort_limit_nm">0.0</param>
+        <param name="joint1_mcu_min">-2.23882553</param><param name="joint1_mcu_max">2.25446674</param><param name="joint1_max_step_rad">0.01</param>
 
         <param name="joint2_sign">1.0</param><param name="joint2_offset">0.0</param>
+        <param name="joint2_position_scale">1.0</param><param name="joint2_effort_scale">1.0</param><param name="joint2_effort_limit_nm">0.0</param>
         <param name="joint2_mcu_min">-2.05669899</param><param name="joint2_mcu_max">0.0</param><param name="joint2_max_step_rad">0.01</param>
 
         <param name="joint3_sign">1.0</param><param name="joint3_offset">0.0</param>
+        <param name="joint3_position_scale">1.0</param><param name="joint3_effort_scale">1.0</param><param name="joint3_effort_limit_nm">0.0</param>
         <param name="joint3_mcu_min">-3.00016972</param><param name="joint3_mcu_max">0.0</param><param name="joint3_max_step_rad">0.01</param>
 
         <param name="joint4_sign">1.0</param><param name="joint4_offset">0.0</param>
+        <param name="joint4_position_scale">1.0</param><param name="joint4_effort_scale">1.0</param><param name="joint4_effort_limit_nm">0.0</param>
         <param name="joint4_mcu_min">0.0</param><param name="joint4_mcu_max">3.00567291</param><param name="joint4_max_step_rad">0.01</param>
 
         <param name="joint5_sign">1.0</param><param name="joint5_offset">0.0</param>
+        <param name="joint5_position_scale">1.0</param><param name="joint5_effort_scale">1.0</param><param name="joint5_effort_limit_nm">0.0</param>
         <param name="joint5_mcu_min">-0.904316101</param><param name="joint5_mcu_max">1.40938965</param><param name="joint5_max_step_rad">0.01</param>
 
         <param name="joint6_sign">1.0</param><param name="joint6_offset">0.0</param>
-        <param name="joint6_mcu_min">-0.650879326</param><param name="joint6_mcu_max">2.32408657</param><param name="joint6_max_step_rad">0.01</param>
+        <param name="joint6_position_scale">1.0</param><param name="joint6_effort_scale">1.0</param><param name="joint6_effort_limit_nm">0.0</param>
+        <param name="joint6_mcu_min">-2.15582775</param><param name="joint6_mcu_max">0.989656677</param><param name="joint6_max_step_rad">0.01</param>
 
         <!-- ========== 夹爪标定参数 ========== -->
         <!-- grip_mcu_min/max: 固件硬限位，不是实测端点 -->
@@ -61,40 +68,48 @@
         <!-- Timing -->
         <param name="valid_time_ms">100</param>
         <param name="state_timeout_ms">100</param>
+        <!-- 当前配套固件的 ARM_MODE_PC_CONTROL 枚举值为 9。 -->
+        <param name="pc_arm_mode">9</param>
       </hardware>
 
       <joint name="joint1">
         <command_interface name="position"/>
+        <command_interface name="effort"/>
         <state_interface name="position"/>
         <state_interface name="velocity"/>
         <state_interface name="effort"/>
       </joint>
       <joint name="joint2">
         <command_interface name="position"/>
+        <command_interface name="effort"/>
         <state_interface name="position"/>
         <state_interface name="velocity"/>
         <state_interface name="effort"/>
       </joint>
       <joint name="joint3">
         <command_interface name="position"/>
+        <command_interface name="effort"/>
         <state_interface name="position"/>
         <state_interface name="velocity"/>
         <state_interface name="effort"/>
       </joint>
       <joint name="joint4">
         <command_interface name="position"/>
+        <command_interface name="effort"/>
         <state_interface name="position"/>
         <state_interface name="velocity"/>
         <state_interface name="effort"/>
       </joint>
       <joint name="joint5">
         <command_interface name="position"/>
+        <command_interface name="effort"/>
         <state_interface name="position"/>
         <state_interface name="velocity"/>
         <state_interface name="effort"/>
       </joint>
       <joint name="joint6">
         <command_interface name="position"/>
+        <command_interface name="effort"/>
         <state_interface name="position"/>
         <state_interface name="velocity"/>
         <state_interface name="effort"/>
